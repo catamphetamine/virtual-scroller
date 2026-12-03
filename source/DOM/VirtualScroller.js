@@ -16,9 +16,10 @@ export default class VirtualScroller {
     const {
       onMount,
       onItemUnmount,
+      updateItemElement,
+      getItemId,
       readyToStart,
       readyToRender,
-      getItemId,
       ...restOptions
     } = options
 
@@ -26,19 +27,17 @@ export default class VirtualScroller {
     // If someone thinks there's a valid use case for it, create an issue.
     this._onMount = onMount
 
-    this.onItemUnmount = onItemUnmount
+    this._getItemId = getItemId
+    this._updateItemElement = updateItemElement
 
-    // A `getItemId(item)` function enables keyed re-renders: when `setItems()`
-    // is called with a newly allocated `items` array, already rendered item
-    // elements can still be reused for the items whose IDs didn't change,
-    // rather than unmounting and re-appending every rendered element.
-    this.getItemId = getItemId
+    this.onItemUnmount = onItemUnmount
 
     this.virtualScroller = new VirtualScrollerCore(
       this.getItemsContainerElement,
       items,
       {
         ...restOptions,
+        getItemId,
         render: this.render
       }
     )
@@ -86,76 +85,162 @@ export default class VirtualScroller {
       itemsContainerElement.style.paddingBottom = px(afterItemsHeight)
     }
 
-    // Perform a diff re-render when the `items` are the same array, and a
-    // keyed diff re-render when the `items` are a different array but a
-    // `getItemId()` function is supplied and every rendered element can be
-    // matched to an item of the new shown window by its ID.
-    // Otherwise, re-render the list from scratch.
-    const diffRender = prevState && items === prevState.items && items.length > 0
-    const keyedRender = !diffRender && this.getItemId &&
-      prevState && prevState.items && prevState.items.length > 0
-        ? this.getKeyedRender(items, firstShownItemIndex, lastShownItemIndex, prevState)
-        : null
+    // (optimization)
+    // It could perform an intelligent "incremental" re-render if the `items` array reference stayed the same.
+    // The individual elements of `items` array might've changed: some elements could be prepended or appended.
+    const isIncrementalRerender = prevState && items === prevState.items && items.length > 0
 
-    // Remove no longer visible items from the DOM.
-    if (diffRender) {
-      // Decrement instead of increment here because
-      // `itemsContainerElement.removeChild()` changes indexes.
+    // (optimization)
+    //
+    // Even when new `items` array is passed, it could still identify previously-encountered items
+    // by calling `getItemId(item)` function, and for those items it could then reuse their existing DOM Elements.
+    //
+    // The idea of implementing this feature was originally submitted by Pavel Buzdin:
+    // https://github.com/catamphetamine/virtual-scroller/pull/24
+    //
+    const isCreateOrUpdateRerender = prevState && this._getItemId && this._updateItemElement
+
+    // If it's an "incremental" rerender, then remove no-longer-visible items from the DOM tree.
+    if (isIncrementalRerender) {
+      // Find no-longer-visible items — those're items that used to be visible
+      // at the previous render but are no longer visible at the current render.
+      //
+      // To find such items, it iterates though the item indexes and finds an intersection
+      // between the previously-visible items range and the newly-visible items range.
+      // The item index is being decremented instead of incremented here
+      // because calling `itemsContainerElement.removeChild()` on an item's element
+      // will shift the indexes of all items after it, so it has to start from the end
+      // of the list and move to the beginning of it.
       let i = prevState.lastShownItemIndex
       while (i >= prevState.firstShownItemIndex) {
         if (i >= firstShownItemIndex && i <= lastShownItemIndex) {
-          // The item is still visible.
+          // The item is still visible. Don't remove it from the DOM tree.
         } else {
           log('DOM: Remove element for item index', i)
-          // The item is no longer visible. Remove it.
+          // The item is no longer visible. Remove it from the DOM tree.
           this.unmountItem(itemsContainerElement.childNodes[i - prevState.firstShownItemIndex])
         }
         i--
       }
-    } else if (keyedRender) {
-      // Unmount the elements whose items are no longer in the shown window.
-      // `unmountItem()` mutates `childNodes`, so the elements are unmounted
-      // by reference while iterating the ID map rather than the child list.
-      for (const [itemId, entry] of keyedRender.elementsById) {
-        if (!keyedRender.newItemIds.has(itemId)) {
-          log('DOM: Remove element for item ID', itemId)
-          keyedRender.elementsById.delete(itemId)
-          this.unmountItem(entry.element)
-        }
-      }
-    } else {
-      log('DOM: Rerender the list from scratch')
-      while (itemsContainerElement.firstChild) {
-        this.unmountItem(itemsContainerElement.firstChild)
-      }
-    }
 
-    if (keyedRender) {
-      this.renderKeyed(keyedRender.elementsById, items, firstShownItemIndex, lastShownItemIndex)
-    } else {
-      // Add newly visible items to the DOM.
-      let shouldPrependItems = diffRender
-      const prependBeforeItemElement = shouldPrependItems && itemsContainerElement.firstChild
-      let i = firstShownItemIndex
+      // Add new visible items to the DOM tree.
+      // The items could be added either by prepending or appending them to the currently-rendered list.
+      // Whether it should prepend or append is decided based on the item's position in the new array.
+      let isPrependingNewItems = true
+      const prependNewItemsBeforeItemElement = itemsContainerElement.firstChild
+      i = firstShownItemIndex
       while (i <= lastShownItemIndex) {
-        if (diffRender && i >= prevState.firstShownItemIndex && i <= prevState.lastShownItemIndex) {
-          // The item is already being rendered.
-          // Next items will be appended rather than prepended.
-          if (shouldPrependItems) {
-            shouldPrependItems = false
+        if (i >= prevState.firstShownItemIndex && i <= prevState.lastShownItemIndex) {
+          // Found the first item that was already rendered at the previous render.
+          // Because this item, and any items after it, will be retained,
+          // the mode should be switched from "prepend items to the list" to
+          // "append items to the list".
+          if (isPrependingNewItems) {
+            isPrependingNewItems = false
           }
         } else {
+          log(`DOM: ${isPrependingNewItems ? 'Pre' : 'Ap'}pend element for item index`, i)
           const item = this.renderItem(items[i])
-          if (shouldPrependItems) {
-            log('DOM: Prepend element for item index', i)
-            // Append `item` to `itemsContainerElement` before the retained items.
-            itemsContainerElement.insertBefore(item, prependBeforeItemElement)
+          if (isPrependingNewItems) {
+            // Prepend `item` to `itemsContainerElement`, i.e. insert it before the items
+            // that're remain from the previous render.
+            itemsContainerElement.insertBefore(item, prependNewItemsBeforeItemElement)
           } else {
-            log('DOM: Append element for item index', i)
             // Append `item` to `itemsContainerElement`.
             itemsContainerElement.appendChild(item)
           }
         }
+        i++
+      }
+    } else if (isCreateOrUpdateRerender) {
+      // If it's a "patch where it can" re-render, see which item elements could be retained (and patched).
+      const itemsForPreviousRender = prevState.items.slice(prevState.firstShownItemIndex, prevState.lastShownItemIndex + 1)
+      const itemIdsForPreviousRender = itemsForPreviousRender.map(this._getItemId)
+      const itemIdsForFutureRender = items.slice(firstShownItemIndex, lastShownItemIndex + 1).map(this._getItemId)
+      const stillRenderedItemIds = itemIdsForPreviousRender.filter((itemId) => itemIdsForFutureRender.indexOf(itemId) >= 0)
+
+      // Remove the DOM Elements for no-longer-rendered items.
+      // Start from the end of the list and move towards the start of the list
+      // because removing a DOM element changes the indexes of all elements after it.
+      let itemElementIndexInPreviousRender = itemIdsForPreviousRender.length - 1
+      while (itemElementIndexInPreviousRender >= 0) {
+        // If the item with this `id` is no longer rendered, detach its element from the DOM tree.
+        if (itemIdsForFutureRender.indexOf(itemIdsForPreviousRender[itemElementIndexInPreviousRender]) < 0) {
+          this.unmountItem(itemsContainerElement.childNodes[itemElementIndexInPreviousRender])
+        }
+        itemElementIndexInPreviousRender--
+      }
+
+      // For each element of the new `items` array, see which ones can just be "patched"
+      // and which ones have to be re-rendered from scratch.
+      let indexOfPrevItemInStillRenderedItems = -1
+      let indexOfThisItemInNewItemsArray = firstShownItemIndex
+      while (indexOfThisItemInNewItemsArray <= lastShownItemIndex) {
+        const itemId = this._getItemId(items[indexOfThisItemInNewItemsArray])
+        const indexOfThisItemInStillRenderedItems = stillRenderedItemIds.indexOf(itemId)
+        let didPatchTheItemElement
+        console.log('@@@@@@@ itemId', itemId)
+        console.log('@@@@@@@ stillRenderedItemIds', stillRenderedItemIds)
+        console.log('@@@@@@@ indexOfThisItemInStillRenderedItems', indexOfThisItemInStillRenderedItems)
+        console.log()
+        if (indexOfThisItemInStillRenderedItems >= 0) {
+          // Check that the order of the items is preserved between the previous render and this new render.
+          if (indexOfThisItemInStillRenderedItems > indexOfPrevItemInStillRenderedItems) {
+            log('DOM: Update element for item index', indexOfThisItemInNewItemsArray)
+            // The order of the items is preserved in the new render.
+            if (this._updateItemElement(
+              itemsContainerElement.childNodes[indexOfThisItemInStillRenderedItems],
+              items[indexOfThisItemInNewItemsArray],
+              itemsForPreviousRender[itemIdsForPreviousRender.indexOf(itemId)]
+            )) {
+              indexOfPrevItemInStillRenderedItems = indexOfThisItemInStillRenderedItems
+              didPatchTheItemElement = true
+            }
+          }
+          if (!didPatchTheItemElement) {
+            // Remove this item from the list of "still rendered" ones, and from screen.
+            // Do that only if the item is out of order rather than when it has a duplicate `id`.
+            if (indexOfThisItemInStillRenderedItems > indexOfPrevItemInStillRenderedItems) {
+              // This item is either out of order, or has a duplicate `id`, or its element couldn't be patched.
+              // The item's element therefore has to be detached from the DOM tree and re-created "from scratch".
+              this.unmountItem(itemsContainerElement.childNodes[indexOfThisItemInStillRenderedItems])
+              // Remove this item from the list of "still rendered" ones.
+              stillRenderedItemIds.splice(indexOfThisItemInStillRenderedItems, 1)
+            }
+          }
+        }
+
+        // If the element for this item couldn't be "patched" — either because it doesn't exist
+        // or because it's out of order — then `indexOfPrevItemInStillRenderedItems` variable
+        // will not be updated, and the element for this item will have to be inserted "from scratch".
+        if (!didPatchTheItemElement) {
+          log('DOM: Insert element for item index', indexOfThisItemInNewItemsArray)
+          const item = this.renderItem(items[indexOfThisItemInNewItemsArray])
+          const prependBeforeItemElement = itemsContainerElement.childNodes[indexOfThisItemInNewItemsArray - firstShownItemIndex]
+          if (prependBeforeItemElement) {
+            itemsContainerElement.insertBefore(item, prependBeforeItemElement)
+          } else {
+            itemsContainerElement.appendChild(item)
+          }
+        }
+
+        // Proceed with the next item.
+        indexOfThisItemInNewItemsArray++
+      }
+    } else {
+      // The new `items` don't seem to have anything in common with the previous ones,
+      // so the list should be re-rendered from scratch. This means that all currently-rendered
+      // item elements should be removed from the DOM tree.
+      log('DOM: Rerender the list from scratch')
+      while (itemsContainerElement.firstChild) {
+        this.unmountItem(itemsContainerElement.firstChild)
+      }
+
+      // Add new visible items to the DOM tree.
+      let i = firstShownItemIndex
+      while (i <= lastShownItemIndex) {
+        log('DOM: Append element for item index', i)
+        itemsContainerElement.appendChild(this.renderItem(items[i]))
         i++
       }
     }
@@ -170,124 +255,6 @@ export default class VirtualScroller {
       if (this._onMount) {
         this._onMount()
       }
-    }
-  }
-
-  /**
-   * Prepares a keyed re-render of the new shown-items window from the
-   * currently rendered elements, or returns `null` when a keyed re-render
-   * isn't possible and the list should be re-rendered from scratch.
-   *
-   * The currently rendered elements are matched to the previous state:
-   * `itemsContainerElement.childNodes[k]` corresponds to
-   * `prevState.items[prevState.firstShownItemIndex + k]` because both the
-   * initial render and the diff/keyed re-renders above always keep the
-   * rendered window contiguous. Every currently rendered item must have a
-   * unique non-`undefined` ID, and every item of the new shown window must
-   * have a unique non-`undefined` ID too — otherwise the list is
-   * re-rendered from scratch.
-   *
-   * Why: `setItems()` is usually called with a newly allocated `items`
-   * array, so the `items === prevState.items` check doesn't trigger a diff
-   * re-render, and an app that prepends older items or appends new ones on
-   * every update (a chat messenger, for example) would unmount and
-   * re-append every rendered element on every update, firing
-   * `disconnectedCallback()` / `connectedCallback()` (or "remount") side
-   * effects in custom elements and forcing layout recalculation.
-   * With a `getItemId()` function supplied, only the elements that actually
-   * left the shown window get unmounted and only the elements that actually
-   * entered it get rendered.
-   */
-  getKeyedRender(items, firstShownItemIndex, lastShownItemIndex, prevState) {
-    if (lastShownItemIndex < firstShownItemIndex) {
-      return null
-    }
-    const childNodes = this.getItemsContainerElement().childNodes
-    const prevWindowLength = prevState.lastShownItemIndex - prevState.firstShownItemIndex + 1
-    if (childNodes.length !== prevWindowLength) {
-      return null
-    }
-    const elementsById = new Map()
-    let i = 0
-    while (i < prevWindowLength) {
-      const item = prevState.items[prevState.firstShownItemIndex + i]
-      const itemId = this.getItemId(item)
-      if (itemId === undefined || elementsById.has(itemId)) {
-        return null
-      }
-      elementsById.set(itemId, {
-        item,
-        element: childNodes[i]
-      })
-      i++
-    }
-    const newItemIds = new Set()
-    i = firstShownItemIndex
-    while (i <= lastShownItemIndex) {
-      const itemId = this.getItemId(items[i])
-      if (itemId === undefined || newItemIds.has(itemId)) {
-        return null
-      }
-      newItemIds.add(itemId)
-      i++
-    }
-    return { elementsById, newItemIds }
-  }
-
-  /**
-   * Renders the new shown-items window reusing already rendered elements
-   * for the items whose IDs didn't change.
-   *
-   * `elementsById` maps an item ID to the currently rendered element for
-   * that item along with the item object it was rendered from. Elements
-   * whose items left the shown window have already been unmounted by the
-   * caller, so `childNodes` contains exactly the surviving elements in
-   * their previous relative order.
-   */
-  renderKeyed(elementsById, items, firstShownItemIndex, lastShownItemIndex) {
-    const itemsContainerElement = this.getItemsContainerElement()
-    // Walk the new window top-to-bottom, keeping, moving, re-rendering or
-    // rendering an element for each position. An element already at its
-    // position is left untouched because `insertBefore()` detaches an
-    // element even when it's inserted at its current position.
-    let childIndex = 0
-    let i = firstShownItemIndex
-    while (i <= lastShownItemIndex) {
-      const item = items[i]
-      const itemId = this.getItemId(item)
-      const entry = elementsById.get(itemId)
-      let element
-      if (entry) {
-        element = entry.element
-        if (entry.item !== item) {
-          // Same item ID but a different item object: re-render the item.
-          // The re-rendered element is inserted before the old one and the
-          // old one is unmounted, so it takes the old one's position.
-          const reRenderedElement = this.renderItem(item)
-          log('DOM: Re-render element for item ID', itemId)
-          itemsContainerElement.insertBefore(reRenderedElement, element)
-          this.unmountItem(element)
-          element = reRenderedElement
-        }
-      } else {
-        element = this.renderItem(item)
-      }
-      // Read the element at the position being filled only after the
-      // possible re-render above: `insertBefore()` with a reference element
-      // that is no longer a child of the container would append the element
-      // to the end instead.
-      const currentElement = itemsContainerElement.childNodes[childIndex] || null
-      if (element !== currentElement) {
-        if (currentElement) {
-          log('DOM: Move element for item ID', itemId)
-          itemsContainerElement.insertBefore(element, currentElement)
-        } else {
-          log('DOM: Append element for item ID', itemId)
-          itemsContainerElement.appendChild(element)
-        }
-      }
-      childIndex++
-      i++
     }
   }
 
@@ -361,7 +328,7 @@ export default class VirtualScroller {
 
   /**
    * @deprecated
-   * `.updateItems()` has been renamed to `.setItems(i)`.
+   * `.updateItems()` has been renamed to `.setItems()`.
    */
   updateItems(newItems, options) {
     warn('`.updateItems()` method was renamed to `.setItems(i)`')

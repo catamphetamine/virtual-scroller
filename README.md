@@ -573,7 +573,7 @@ The `VirtualScroller` class is based on the ["core"](#core) component, and its c
 
 * `itemsContainerElement` — Items container DOM `Element`. Alternatively, one could pass a `getItemsContainerElement()` function that returns a DOM `Element`.
 * `items` — The list of items.
-* `renderItem(item): Element` — A function that transforms an `item` into a DOM `Element`.
+* `renderItem(item): Element` — A function that creates a DOM `Element` for a given `item`.
 * `options` — (optional) See the "Available options" section below.
 
 <!-- It `.start()`s automatically upon being created, so there's no need to call `.start()` after creating it. -->
@@ -643,11 +643,13 @@ const virtualScroller = new VirtualScroller(
 
 <!-- * `onMount()` — Is called before `VirtualScroller.onMount()` is called. -->
 
-* `onItemUnmount(itemElement: Element)` — Will be called every time when the list unmounts a DOM `Element` for some item that is no longer visible. Rather than discarding such a DOM `Element`, the application could reuse it for another item. Why? Because they say that reusing existing DOM `Element`s is 2-6 times [faster](https://github.com/ChrisAntaki/dom-pool#what-performance-gains-can-i-expect) than creating new ones.
-
 * `readyToStart: boolean` — By default, the list gets rendered and starts working immediately after `new VirtualScroller()` constructor is called. Theoretically, one could imagine how such streamlined pipeline might not be suitable for all possible edge cases, so to opt out of the immediate auto-start behavior, a developer could pass a `readyToStart: false` option when creating a `VirtualScroller` instance. In that case, the `VirtualScroller` instance will perform just the initial render (with the initial `state`), after which it will "freeze" itself until the developer manually calls `.start()` instance method, at which point the list will be unblocked from re-rendering itself in response to user's actions, such as scrolling the page.
 
 * `readyToRender: boolean` — The `readyToStart: false` option described above "freezes" the list for any updates but it still performs the initial render of it. If even the initial render of the list should be postponed, pass `readyToRender: false` option, and it will not only prevent the automatic "start" of the `VirtualScroller` at creation time, but it will also prevent the automatic initial render of it until the developer manually calls `.start()` instance method.
+
+* `onItemUnmount(itemElement: Element)` — Will be called every time when the list unmounts a DOM `Element` for some item that is no longer visible. Rather than discarding such a DOM `Element`, the application could reuse it for another item. Why? Because they say that reusing existing DOM `Element`s is 2-6 times [faster](https://github.com/ChrisAntaki/dom-pool#what-performance-gains-can-i-expect) than creating new ones.
+
+* `updateItemElement(itemElement: Element, item, itemForPreviousRender): boolean` — A function that attempts to "patch" an existing DOM `Element` for a given `item`, and returns whether it was able to do that. If it wasn't able to patch the item's `Element` then it will fall back to re-rendering the item from scratch. This function will only be used when your code calls `.setItems(items)` method with a different `items` array, and only if you pass an accompanying `getItemId(item)` [option](#options). Who needs to pass this function? Those would be "advanced" applications that frequently call `.setItems(items)` method, and for which buttery-smooth UI performance is extremely important. For example, consider a "chat" application that periodically re-fetches messages from the server. On every re-fetch it receives a new `items` array, even if the messages themselves are the same. Then it calls `.setItems(items)` which re-renders the entire DOM tree from scratch because the `items` array is now different. But it could do smarter if you teach it how to preserve most of the old DOM `Element`s where it can. And you do that by supplying this function, along with `getItemId(item)`, because it will only be used for updating the items whose `id`s took part in the previous render.
 
 * Any other [options](#options) are simply passed through to the ["core"](#core) component.
 </details>
@@ -805,7 +807,7 @@ const virtualScroller = new VirtualScroller(getContainerElement, items, {
 
     container.children = items
       .slice(firstShownItemIndex, lastShownItemIndex + 1)
-      .map(createItemElement)
+      .map(renderItem)
   }
 })
 

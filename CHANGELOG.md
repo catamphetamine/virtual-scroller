@@ -1,5 +1,12 @@
 <!-- `virtual-scroller`: in `.updateItems()` handle a case when `items.length` is the same, in which case find different items and if those items are rendered then maybe update them on screen and update their height, if the items are past rendered then maybe just discard all item heights past rendered, if the items are before rendered then maybe ignore and it will jump on scroll up which is kinda acceptable. -->
 
+1.16.5 / 03.12.2026
+===================
+
+* Added an optimization the `/dom` implementation of `VirtualScroller`: a new option called `updateItemElement()` function.
+  * Sidenote: This feature implementation was originally [submitted](https://github.com/catamphetamine/virtual-scroller/pull/24) by [Pavel Buzdin](https://github.com/pbuzdin).
+  * `updateItemElement(itemElement: Element, item, itemForPreviousRender): boolean` — A function that attempts to "patch" an existing DOM `Element` for a given `item`, and returns whether it was able to do that. If it wasn't able to patch the item's `Element` then it will fall back to re-rendering the item from scratch. This function will only be used when your code calls `.setItems(items)` method with a different `items` array, and only if you pass an accompanying `getItemId(item)` [option](#options). Who needs to pass this function? Those would be "advanced" applications that frequently call `.setItems(items)` method, and for which buttery-smooth UI performance is extremely important. For example, consider a "chat" application that periodically re-fetches messages from the server. On every re-fetch it receives a new `items` array, even if the messages themselves are the same. Then it calls `.setItems(items)` which re-renders the entire DOM tree from scratch because the `items` array is now different. But it could do smarter if you teach it how to preserve most of the old DOM `Element`s where it can. And you do that by supplying this function, along with `getItemId(item)`, because it will only be used for updating the items whose `id`s took part in the previous render.
+
 1.16.4 / 08.03.2026
 ===================
 

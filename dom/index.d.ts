@@ -8,6 +8,7 @@ interface Options<Item, ItemState> extends VirtualScrollerCommonOptions<Item, It
 	scrollableContainer?: HTMLElement;
 	getScrollableContainer?(): HTMLElement;
 	onItemUnmount?(itemElement: HTMLElement): void;
+	updateItemElement?(itemElement: HTMLElement, item: Item, itemForPreviousRender: Item): boolean;
 	readyToStart?: boolean;
 	readyToRender?: boolean;
 }
